@@ -1,0 +1,884 @@
+"""
+Endpoint tests for webhook ingestion.
+
+Tests the full receive → verify → store → ack flow for both providers.
+Covers happy paths, security, error handling, duplicates, and race conditions.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import json
+import os
+from unittest.mock import patch
+
+from django.test import TestCase
+from rest_framework import status
+from rest_framework.test import APIClient
+
+from apps.webhooks.models import WebhookEvent
+from apps.webhooks.services.idempotency import generate_idempotency_key
+
+
+# ---------------------------------------------------------------------------
+# Test fixtures
+# ---------------------------------------------------------------------------
+
+PAYSTACK_SECRET = "sk_test_abc123secretkey"
+FLUTTERWAVE_SECRET = "FLWSECK-abc123secret-hash"
+
+# Realistic Paystack payload
+PAYSTACK_PAYLOAD = {
+    "event": "charge.success",
+    "data": {
+        "id": 283498123,
+        "status": "success",
+        "reference": "qzgbopkut8",
+        "amount": 50000,
+        "currency": "NGN",
+        "customer": {"email": "[email protected]"},
+    },
+}
+
+# Realistic Flutterwave payload
+FLUTTERWAVE_PAYLOAD = {
+    "id": "wbk_W5p6ktwU0jQ8RO4By860",
+    "type": "charge.completed",
+    "timestamp": 1735116884019,
+    "data": {
+        "id": "chg_Hq4oBRTJ4r",
+        "status": "succeeded",
+        "reference": "49c3c6f5-aedd-4443-9eb4-92c1758f04a",
+        "amount": 2500,
+        "currency": "KES",
+        "customer": {"email": "[email protected]"},
+    },
+}
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+def _compute_paystack_signature(secret: str, body: bytes) -> str:
+    """Compute Paystack HMAC SHA-512 hex signature."""
+    return hmac.new(
+        secret.encode("utf-8"),
+        body,
+        hashlib.sha512,
+    ).hexdigest()
+
+
+def _compute_flutterwave_signature(secret: str, body: bytes) -> str:
+    """Compute Flutterwave HMAC SHA-256 base64 signature."""
+    digest = hmac.new(
+        secret.encode("utf-8"),
+        body,
+        hashlib.sha256,
+    ).digest()
+    return base64.b64encode(digest).decode("utf-8")
+
+
+def _paystack_body(payload: dict | None = None) -> bytes:
+    """Encode a Paystack payload as JSON bytes."""
+    return json.dumps(payload or PAYSTACK_PAYLOAD, separators=(",", ":")).encode(
+        "utf-8"
+    )
+
+
+def _flutterwave_body(payload: dict | None = None) -> bytes:
+    """Encode a Flutterwave payload as JSON bytes."""
+    return json.dumps(
+        payload or FLUTTERWAVE_PAYLOAD, separators=(",", ":")
+    ).encode("utf-8")
+
+
+# ===========================================================================
+# Paystack endpoint tests
+# ===========================================================================
+
+
+class PaystackWebhookEndpointTest(TestCase):
+    """Tests for POST /api/v1/webhooks/paystack/"""
+
+    def setUp(self):
+        self.client = APIClient()
+        self.url = "/api/v1/webhooks/paystack/"
+        self.patcher = patch.dict(
+            os.environ, {"PAYSTACK_SECRET_KEY": PAYSTACK_SECRET}
+        )
+        self.patcher.start()
+        self.addCleanup(self.patcher.stop)
+
+    # --- Happy path ---
+
+    def test_valid_signed_webhook_creates_event(self):
+        """A correctly signed Paystack webhook creates a WebhookEvent."""
+        body = _paystack_body()
+        sig = _compute_paystack_signature(PAYSTACK_SECRET, body)
+
+        response = self.client.post(
+            self.url,
+            data=body,
+            content_type="application/json",
+            HTTP_X_PAYSTACK_SIGNATURE=sig,
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(response.data["status"], "accepted")
+
+        event = WebhookEvent.objects.get()
+        expected_key = generate_idempotency_key(
+            WebhookEvent.Provider.PAYSTACK,
+            "charge.success",
+            PAYSTACK_PAYLOAD,
+        )
+        self.assertEqual(event.provider, WebhookEvent.Provider.PAYSTACK)
+        self.assertEqual(event.event_type, "charge.success")
+        self.assertEqual(event.idempotency_key, expected_key)
+        self.assertEqual(event.payload["data"]["id"], 283498123)
+        self.assertEqual(event.status, WebhookEvent.Status.RECEIVED)
+
+    def test_valid_event_has_correct_fields(self):
+        """Created event populates all expected fields."""
+        body = _paystack_body()
+        sig = _compute_paystack_signature(PAYSTACK_SECRET, body)
+
+        self.client.post(
+            self.url,
+            data=body,
+            content_type="application/json",
+            HTTP_X_PAYSTACK_SIGNATURE=sig,
+        )
+
+        event = WebhookEvent.objects.get()
+        self.assertIsNotNone(event.id)  # UUID primary key
+        self.assertIsNotNone(event.received_at)
+        self.assertIsNone(event.processed_at)
+        self.assertIsNone(event.error_message)
+
+    # --- Invalid signature ---
+
+    def test_invalid_signature_rejected(self):
+        """A webhook with an incorrect signature is rejected."""
+        body = _paystack_body()
+
+        response = self.client.post(
+            self.url,
+            data=body,
+            content_type="application/json",
+            HTTP_X_PAYSTACK_SIGNATURE="a" * 128,
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(response.data["detail"], "Invalid signature.")
+        self.assertFalse(WebhookEvent.objects.exists())
+
+    def test_missing_signature_rejected(self):
+        """A webhook without a signature header is rejected."""
+        body = _paystack_body()
+
+        response = self.client.post(
+            self.url,
+            data=body,
+            content_type="application/json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertFalse(WebhookEvent.objects.exists())
+
+    def test_empty_signature_rejected(self):
+        """An empty signature header is rejected."""
+        body = _paystack_body()
+
+        response = self.client.post(
+            self.url,
+            data=body,
+            content_type="application/json",
+            HTTP_X_PAYSTACK_SIGNATURE="",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertFalse(WebhookEvent.objects.exists())
+
+    # --- Duplicate handling ---
+
+    def test_duplicate_webhook_returns_duplicate(self):
+        """Sending the same signed webhook twice returns duplicate."""
+        body = _paystack_body()
+        sig = _compute_paystack_signature(PAYSTACK_SECRET, body)
+
+        # First request — accepted
+        response1 = self.client.post(
+            self.url,
+            data=body,
+            content_type="application/json",
+            HTTP_X_PAYSTACK_SIGNATURE=sig,
+        )
+        self.assertEqual(response1.status_code, status.HTTP_201_CREATED)
+
+        # Second request — duplicate
+        response2 = self.client.post(
+            self.url,
+            data=body,
+            content_type="application/json",
+            HTTP_X_PAYSTACK_SIGNATURE=sig,
+        )
+        self.assertEqual(response2.status_code, status.HTTP_200_OK)
+        self.assertEqual(response2.data["status"], "duplicate")
+
+        # Only one event in the database
+        self.assertEqual(WebhookEvent.objects.count(), 1)
+
+    def test_duplicate_does_not_create_second_record(self):
+        """Duplicate webhook leaves exactly one WebhookEvent."""
+        body = _paystack_body()
+        sig = _compute_paystack_signature(PAYSTACK_SECRET, body)
+
+        for _ in range(5):
+            self.client.post(
+                self.url,
+                data=body,
+                content_type="application/json",
+                HTTP_X_PAYSTACK_SIGNATURE=sig,
+            )
+
+        self.assertEqual(WebhookEvent.objects.count(), 1)
+
+    # --- Malformed JSON ---
+
+    def test_malformed_json_after_valid_signature_rejected(self):
+        """If signature is valid but JSON is malformed, reject safely."""
+        # Sign some invalid JSON with a valid signature
+        malformed_body = b"{invalid json"
+        sig = _compute_paystack_signature(PAYSTACK_SECRET, malformed_body)
+
+        response = self.client.post(
+            self.url,
+            data=malformed_body,
+            content_type="application/json",
+            HTTP_X_PAYSTACK_SIGNATURE=sig,
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("Malformed JSON", response.data["detail"])
+        self.assertFalse(WebhookEvent.objects.exists())
+
+    # --- Missing configuration ---
+
+    def test_missing_configuration_returns_500(self):
+        """Missing PAYSTACK_SECRET_KEY returns a safe 500 error."""
+        self.patcher.stop()
+        with patch.dict(os.environ, {"PAYSTACK_SECRET_KEY": ""}, clear=False):
+            response = self.client.post(
+                self.url,
+                data=_paystack_body(),
+                content_type="application/json",
+            )
+
+        self.assertEqual(
+            response.status_code, status.HTTP_500_INTERNAL_SERVER_ERROR
+        )
+        self.assertIn("configuration", response.data["detail"].lower())
+        # Ensure no secrets leak in the response
+        self.assertNotIn(PAYSTACK_SECRET, json.dumps(response.data))
+
+    # --- HTTP method restrictions ---
+
+    def test_get_rejected(self):
+        """GET requests are rejected."""
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, status.HTTP_405_METHOD_NOT_ALLOWED)
+
+    def test_put_rejected(self):
+        """PUT requests are rejected."""
+        response = self.client.put(self.url, data=b"{}", content_type="application/json")
+        self.assertEqual(response.status_code, status.HTTP_405_METHOD_NOT_ALLOWED)
+
+    def test_patch_rejected(self):
+        """PATCH requests are rejected."""
+        response = self.client.patch(
+            self.url, data=b"{}", content_type="application/json"
+        )
+        self.assertEqual(response.status_code, status.HTTP_405_METHOD_NOT_ALLOWED)
+
+    def test_delete_rejected(self):
+        """DELETE requests are rejected."""
+        response = self.client.delete(self.url)
+        self.assertEqual(response.status_code, status.HTTP_405_METHOD_NOT_ALLOWED)
+
+    # --- Signature verification ordering ---
+
+    def test_invalid_signature_never_reaches_database(self):
+        """Invalid webhooks never cause a database write."""
+        body = _paystack_body()
+
+        self.client.post(
+            self.url,
+            data=body,
+            content_type="application/json",
+            HTTP_X_PAYSTACK_SIGNATURE="wrong",
+        )
+
+        self.assertEqual(WebhookEvent.objects.count(), 0)
+
+    def test_modified_payload_rejected(self):
+        """A valid signature for a modified payload is rejected."""
+        body = _paystack_body()
+        sig = _compute_paystack_signature(PAYSTACK_SECRET, body)
+
+        # Modify the body after signing
+        modified_body = body.replace(b"50000", b"99999")
+
+        response = self.client.post(
+            self.url,
+            data=modified_body,
+            content_type="application/json",
+            HTTP_X_PAYSTACK_SIGNATURE=sig,
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertFalse(WebhookEvent.objects.exists())
+
+    # --- Response consistency ---
+
+    def test_accepted_response_format(self):
+        """Accepted response has consistent format."""
+        body = _paystack_body()
+        sig = _compute_paystack_signature(PAYSTACK_SECRET, body)
+
+        response = self.client.post(
+            self.url,
+            data=body,
+            content_type="application/json",
+            HTTP_X_PAYSTACK_SIGNATURE=sig,
+        )
+
+        self.assertEqual(response.data, {"status": "accepted"})
+
+    def test_duplicate_response_format(self):
+        """Duplicate response has consistent format."""
+        body = _paystack_body()
+        sig = _compute_paystack_signature(PAYSTACK_SECRET, body)
+
+        # Create the first event
+        self.client.post(
+            self.url,
+            data=body,
+            content_type="application/json",
+            HTTP_X_PAYSTACK_SIGNATURE=sig,
+        )
+
+        # Send duplicate
+        response = self.client.post(
+            self.url,
+            data=body,
+            content_type="application/json",
+            HTTP_X_PAYSTACK_SIGNATURE=sig,
+        )
+
+        self.assertEqual(response.data, {"status": "duplicate"})
+
+
+# ===========================================================================
+# Flutterwave endpoint tests
+# ===========================================================================
+
+
+class FlutterwaveWebhookEndpointTest(TestCase):
+    """Tests for POST /api/v1/webhooks/flutterwave/"""
+
+    def setUp(self):
+        self.client = APIClient()
+        self.url = "/api/v1/webhooks/flutterwave/"
+        self.patcher = patch.dict(
+            os.environ, {"FLUTTERWAVE_SECRET_HASH": FLUTTERWAVE_SECRET}
+        )
+        self.patcher.start()
+        self.addCleanup(self.patcher.stop)
+
+    # --- Happy path ---
+
+    def test_valid_signed_webhook_creates_event(self):
+        """A correctly signed Flutterwave webhook creates a WebhookEvent."""
+        body = _flutterwave_body()
+        sig = _compute_flutterwave_signature(FLUTTERWAVE_SECRET, body)
+
+        response = self.client.post(
+            self.url,
+            data=body,
+            content_type="application/json",
+            HTTP_FLUTTERWAVE_SIGNATURE=sig,
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(response.data["status"], "accepted")
+
+        event = WebhookEvent.objects.get()
+        self.assertEqual(event.provider, WebhookEvent.Provider.FLUTTERWAVE)
+        self.assertEqual(event.event_type, "charge.completed")
+        self.assertEqual(
+            event.payload["data"]["id"], "chg_Hq4oBRTJ4r"
+        )
+        self.assertEqual(event.status, WebhookEvent.Status.RECEIVED)
+
+    def test_valid_event_has_correct_fields(self):
+        """Created event populates all expected fields."""
+        body = _flutterwave_body()
+        sig = _compute_flutterwave_signature(FLUTTERWAVE_SECRET, body)
+
+        self.client.post(
+            self.url,
+            data=body,
+            content_type="application/json",
+            HTTP_FLUTTERWAVE_SIGNATURE=sig,
+        )
+
+        event = WebhookEvent.objects.get()
+        self.assertIsNotNone(event.id)
+        self.assertIsNotNone(event.received_at)
+        self.assertIsNone(event.processed_at)
+        self.assertIsNone(event.error_message)
+
+    # --- Invalid signature ---
+
+    def test_invalid_signature_rejected(self):
+        """A webhook with an incorrect signature is rejected."""
+        body = _flutterwave_body()
+
+        response = self.client.post(
+            self.url,
+            data=body,
+            content_type="application/json",
+            HTTP_FLUTTERWAVE_SIGNATURE="a" * 44,
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(response.data["detail"], "Invalid signature.")
+        self.assertFalse(WebhookEvent.objects.exists())
+
+    def test_missing_signature_rejected(self):
+        """A webhook without a signature header is rejected."""
+        body = _flutterwave_body()
+
+        response = self.client.post(
+            self.url,
+            data=body,
+            content_type="application/json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertFalse(WebhookEvent.objects.exists())
+
+    def test_empty_signature_rejected(self):
+        """An empty signature header is rejected."""
+        body = _flutterwave_body()
+
+        response = self.client.post(
+            self.url,
+            data=body,
+            content_type="application/json",
+            HTTP_FLUTTERWAVE_SIGNATURE="",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertFalse(WebhookEvent.objects.exists())
+
+    # --- Duplicate handling ---
+
+    def test_duplicate_webhook_returns_duplicate(self):
+        """Sending the same signed webhook twice returns duplicate."""
+        body = _flutterwave_body()
+        sig = _compute_flutterwave_signature(FLUTTERWAVE_SECRET, body)
+
+        # First request — accepted
+        response1 = self.client.post(
+            self.url,
+            data=body,
+            content_type="application/json",
+            HTTP_FLUTTERWAVE_SIGNATURE=sig,
+        )
+        self.assertEqual(response1.status_code, status.HTTP_201_CREATED)
+
+        # Second request — duplicate
+        response2 = self.client.post(
+            self.url,
+            data=body,
+            content_type="application/json",
+            HTTP_FLUTTERWAVE_SIGNATURE=sig,
+        )
+        self.assertEqual(response2.status_code, status.HTTP_200_OK)
+        self.assertEqual(response2.data["status"], "duplicate")
+
+        # Only one event in the database
+        self.assertEqual(WebhookEvent.objects.count(), 1)
+
+    # --- Malformed JSON ---
+
+    def test_malformed_json_after_valid_signature_rejected(self):
+        """If signature is valid but JSON is malformed, reject safely."""
+        malformed_body = b"{invalid json"
+        sig = _compute_flutterwave_signature(FLUTTERWAVE_SECRET, malformed_body)
+
+        response = self.client.post(
+            self.url,
+            data=malformed_body,
+            content_type="application/json",
+            HTTP_FLUTTERWAVE_SIGNATURE=sig,
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("Malformed JSON", response.data["detail"])
+        self.assertFalse(WebhookEvent.objects.exists())
+
+    # --- Missing configuration ---
+
+    def test_missing_configuration_returns_500(self):
+        """Missing FLUTTERWAVE_SECRET_HASH returns a safe 500 error."""
+        self.patcher.stop()
+        with patch.dict(
+            os.environ, {"FLUTTERWAVE_SECRET_HASH": ""}, clear=False
+        ):
+            response = self.client.post(
+                self.url,
+                data=_flutterwave_body(),
+                content_type="application/json",
+            )
+
+        self.assertEqual(
+            response.status_code, status.HTTP_500_INTERNAL_SERVER_ERROR
+        )
+        self.assertIn("configuration", response.data["detail"].lower())
+        self.assertNotIn(FLUTTERWAVE_SECRET, json.dumps(response.data))
+
+    # --- HTTP method restrictions ---
+
+    def test_get_rejected(self):
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, status.HTTP_405_METHOD_NOT_ALLOWED)
+
+    def test_put_rejected(self):
+        response = self.client.put(
+            self.url, data=b"{}", content_type="application/json"
+        )
+        self.assertEqual(response.status_code, status.HTTP_405_METHOD_NOT_ALLOWED)
+
+    def test_patch_rejected(self):
+        response = self.client.patch(
+            self.url, data=b"{}", content_type="application/json"
+        )
+        self.assertEqual(response.status_code, status.HTTP_405_METHOD_NOT_ALLOWED)
+
+    def test_delete_rejected(self):
+        response = self.client.delete(self.url)
+        self.assertEqual(response.status_code, status.HTTP_405_METHOD_NOT_ALLOWED)
+
+    # --- Signature verification ordering ---
+
+    def test_invalid_signature_never_reaches_database(self):
+        """Invalid webhooks never cause a database write."""
+        body = _flutterwave_body()
+
+        self.client.post(
+            self.url,
+            data=body,
+            content_type="application/json",
+            HTTP_FLUTTERWAVE_SIGNATURE="wrong",
+        )
+
+        self.assertEqual(WebhookEvent.objects.count(), 0)
+
+    def test_modified_payload_rejected(self):
+        """A valid signature for a modified payload is rejected."""
+        body = _flutterwave_body()
+        sig = _compute_flutterwave_signature(FLUTTERWAVE_SECRET, body)
+
+        modified_body = body.replace(b"2500", b"9999")
+
+        response = self.client.post(
+            self.url,
+            data=modified_body,
+            content_type="application/json",
+            HTTP_FLUTTERWAVE_SIGNATURE=sig,
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertFalse(WebhookEvent.objects.exists())
+
+    # --- Response consistency ---
+
+    def test_accepted_response_format(self):
+        body = _flutterwave_body()
+        sig = _compute_flutterwave_signature(FLUTTERWAVE_SECRET, body)
+
+        response = self.client.post(
+            self.url,
+            data=body,
+            content_type="application/json",
+            HTTP_FLUTTERWAVE_SIGNATURE=sig,
+        )
+
+        self.assertEqual(response.data, {"status": "accepted"})
+
+    def test_duplicate_response_format(self):
+        body = _flutterwave_body()
+        sig = _compute_flutterwave_signature(FLUTTERWAVE_SECRET, body)
+
+        self.client.post(
+            self.url,
+            data=body,
+            content_type="application/json",
+            HTTP_FLUTTERWAVE_SIGNATURE=sig,
+        )
+
+        response = self.client.post(
+            self.url,
+            data=body,
+            content_type="application/json",
+            HTTP_FLUTTERWAVE_SIGNATURE=sig,
+        )
+
+        self.assertEqual(response.data, {"status": "duplicate"})
+
+
+# ===========================================================================
+# Cross-cutting concern tests
+# ===========================================================================
+
+
+class SignatureVerificationOrderingTest(TestCase):
+    """Ensure signature verification happens before payload processing."""
+
+    def setUp(self):
+        self.client = APIClient()
+        self.patcher = patch.dict(
+            os.environ,
+            {
+                "PAYSTACK_SECRET_KEY": PAYSTACK_SECRET,
+                "FLUTTERWAVE_SECRET_HASH": FLUTTERWAVE_SECRET,
+            },
+        )
+        self.patcher.start()
+        self.addCleanup(self.patcher.stop)
+
+    def test_paystack_signature_checked_before_json_parsing(self):
+        """Invalid signature → 400, even if JSON is valid."""
+        body = _paystack_body()
+
+        response = self.client.post(
+            "/api/v1/webhooks/paystack/",
+            data=body,
+            content_type="application/json",
+            HTTP_X_PAYSTACK_SIGNATURE="wrong",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertFalse(WebhookEvent.objects.exists())
+
+    def test_flutterwave_signature_checked_before_json_parsing(self):
+        """Invalid signature → 400, even if JSON is valid."""
+        body = _flutterwave_body()
+
+        response = self.client.post(
+            "/api/v1/webhooks/flutterwave/",
+            data=body,
+            content_type="application/json",
+            HTTP_FLUTTERWAVE_SIGNATURE="wrong",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertFalse(WebhookEvent.objects.exists())
+
+
+class DatabaseSafetyTest(TestCase):
+    """Ensure invalid webhooks never cause database writes."""
+
+    def setUp(self):
+        self.client = APIClient()
+        self.patcher = patch.dict(
+            os.environ,
+            {
+                "PAYSTACK_SECRET_KEY": PAYSTACK_SECRET,
+                "FLUTTERWAVE_SECRET_HASH": FLUTTERWAVE_SECRET,
+            },
+        )
+        self.patcher.start()
+        self.addCleanup(self.patcher.stop)
+
+    def test_paystack_invalid_sig_never_writes(self):
+        self.client.post(
+            "/api/v1/webhooks/paystack/",
+            data=_paystack_body(),
+            content_type="application/json",
+            HTTP_X_PAYSTACK_SIGNATURE="wrong",
+        )
+        self.assertEqual(WebhookEvent.objects.count(), 0)
+
+    def test_flutterwave_invalid_sig_never_writes(self):
+        self.client.post(
+            "/api/v1/webhooks/flutterwave/",
+            data=_flutterwave_body(),
+            content_type="application/json",
+            HTTP_FLUTTERWAVE_SIGNATURE="wrong",
+        )
+        self.assertEqual(WebhookEvent.objects.count(), 0)
+
+    def test_paystack_malformed_json_never_writes(self):
+        malformed_body = b"not json at all"
+        sig = _compute_paystack_signature(PAYSTACK_SECRET, malformed_body)
+        self.client.post(
+            "/api/v1/webhooks/paystack/",
+            data=malformed_body,
+            content_type="application/json",
+            HTTP_X_PAYSTACK_SIGNATURE=sig,
+        )
+        self.assertEqual(WebhookEvent.objects.count(), 0)
+
+    def test_flutterwave_malformed_json_never_writes(self):
+        malformed_body = b"not json at all"
+        sig = _compute_flutterwave_signature(FLUTTERWAVE_SECRET, malformed_body)
+        self.client.post(
+            "/api/v1/webhooks/flutterwave/",
+            data=malformed_body,
+            content_type="application/json",
+            HTTP_FLUTTERWAVE_SIGNATURE=sig,
+        )
+        self.assertEqual(WebhookEvent.objects.count(), 0)
+
+
+class DuplicateRaceConditionTest(TestCase):
+    """Simulate race-condition duplicate scenarios."""
+
+    def setUp(self):
+        self.client = APIClient()
+        self.url = "/api/v1/webhooks/paystack/"
+        self.patcher = patch.dict(
+            os.environ, {"PAYSTACK_SECRET_KEY": PAYSTACK_SECRET}
+        )
+        self.patcher.start()
+        self.addCleanup(self.patcher.stop)
+
+    def test_concurrent_duplicate_handled_by_constraint(self):
+        """Simulate: another request inserted the same event between
+        signature verification and our insert. The IntegrityError
+        is caught and returns duplicate."""
+        body = _paystack_body()
+        sig = _compute_paystack_signature(PAYSTACK_SECRET, body)
+
+        # Simulate another request already creating the same event
+        # by pre-inserting with the same idempotency key.
+        # We need to compute the actual idempotency key.
+        from apps.webhooks.services.idempotency import generate_idempotency_key
+
+        idem_key = generate_idempotency_key(
+            WebhookEvent.Provider.PAYSTACK,
+            PAYSTACK_PAYLOAD["event"],
+            PAYSTACK_PAYLOAD,
+        )
+        WebhookEvent.objects.create(
+            provider=WebhookEvent.Provider.PAYSTACK,
+            event_type=PAYSTACK_PAYLOAD["event"],
+            idempotency_key=idem_key,
+            payload=PAYSTACK_PAYLOAD,
+        )
+
+        # Now our request should get duplicate, not a 500
+        response = self.client.post(
+            self.url,
+            data=body,
+            content_type="application/json",
+            HTTP_X_PAYSTACK_SIGNATURE=sig,
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["status"], "duplicate")
+        self.assertEqual(WebhookEvent.objects.count(), 1)
+
+    def test_different_providers_same_key_do_not_conflict(self):
+        """Same idempotency key for different providers creates two events."""
+        # Create a Paystack event
+        ps_body = _paystack_body()
+        ps_sig = _compute_paystack_signature(PAYSTACK_SECRET, ps_body)
+        self.client.post(
+            "/api/v1/webhooks/paystack/",
+            data=ps_body,
+            content_type="application/json",
+            HTTP_X_PAYSTACK_SIGNATURE=ps_sig,
+        )
+
+        # Create a Flutterwave event
+        fw_body = _flutterwave_body()
+        fw_sig = _compute_flutterwave_signature(FLUTTERWAVE_SECRET, fw_body)
+        self.patcher.stop()
+        with patch.dict(
+            os.environ, {"FLUTTERWAVE_SECRET_HASH": FLUTTERWAVE_SECRET}
+        ):
+            self.client.post(
+                "/api/v1/webhooks/flutterwave/",
+                data=fw_body,
+                content_type="application/json",
+                HTTP_FLUTTERWAVE_SIGNATURE=fw_sig,
+            )
+
+        # Both events exist — provider isolation holds
+        self.assertEqual(WebhookEvent.objects.count(), 2)
+        self.assertEqual(
+            WebhookEvent.objects.filter(provider="paystack").count(), 1
+        )
+        self.assertEqual(
+            WebhookEvent.objects.filter(provider="flutterwave").count(), 1
+        )
+
+
+class ResponseConsistencyTest(TestCase):
+    """Ensure responses never expose secrets or sensitive details."""
+
+    def setUp(self):
+        self.client = APIClient()
+        self.patcher = patch.dict(
+            os.environ,
+            {
+                "PAYSTACK_SECRET_KEY": PAYSTACK_SECRET,
+                "FLUTTERWAVE_SECRET_HASH": FLUTTERWAVE_SECRET,
+            },
+        )
+        self.patcher.start()
+        self.addCleanup(self.patcher.stop)
+
+    def test_invalid_sig_response_hides_secret(self):
+        response = self.client.post(
+            "/api/v1/webhooks/paystack/",
+            data=_paystack_body(),
+            content_type="application/json",
+            HTTP_X_PAYSTACK_SIGNATURE="wrong",
+        )
+        response_str = json.dumps(response.data)
+        self.assertNotIn(PAYSTACK_SECRET, response_str)
+        self.assertNotIn("sk_test", response_str)
+
+    def test_config_error_response_hides_secret(self):
+        self.patcher.stop()
+        with patch.dict(os.environ, {"PAYSTACK_SECRET_KEY": ""}, clear=False):
+            response = self.client.post(
+                "/api/v1/webhooks/paystack/",
+                data=_paystack_body(),
+                content_type="application/json",
+            )
+        response_str = json.dumps(response.data)
+        self.assertNotIn(PAYSTACK_SECRET, response_str)
+        self.assertNotIn("sk_test", response_str)
+
+    def test_malformed_json_response_hides_body(self):
+        malformed_body = b"{bad"
+        sig = _compute_paystack_signature(PAYSTACK_SECRET, malformed_body)
+        response = self.client.post(
+            "/api/v1/webhooks/paystack/",
+            data=malformed_body,
+            content_type="application/json",
+            HTTP_X_PAYSTACK_SIGNATURE=sig,
+        )
+        response_str = json.dumps(response.data)
+        self.assertNotIn("bad", response_str)
