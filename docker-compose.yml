@@ -1,0 +1,16 @@
+services:
+  postgres:
+    image: postgres:16
+    container_name: relayengine_postgres
+    restart: unless-stopped
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-relayengine}
+      POSTGRES_USER: ${POSTGRES_USER:-relayengine}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-relayengine_dev}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+
+volumes:
+  postgres_data:
