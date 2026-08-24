@@ -31,6 +31,7 @@ from apps.webhooks.exceptions import (
 from apps.webhooks.models import WebhookEvent
 from apps.webhooks.services.idempotency import generate_idempotency_key
 from apps.webhooks.services.signature import verify_webhook_signature
+from apps.webhooks.tasks import process_webhook_event
 
 logger = logging.getLogger(__name__)
 
@@ -100,12 +101,15 @@ def _handle_webhook(request, provider: str) -> Response:
     # --- Step 6: Persist the WebhookEvent ---
     try:
         with transaction.atomic():
-            WebhookEvent.objects.create(
+            event = WebhookEvent.objects.create(
                 provider=provider,
                 event_type=event_type,
                 idempotency_key=idempotency_key,
                 payload=payload,
                 # status defaults to RECEIVED via the model
+            )
+            transaction.on_commit(
+                lambda: process_webhook_event.delay(str(event.id))
             )
     except IntegrityError:
         # UniqueConstraint on (provider, idempotency_key) — this is a duplicate.
@@ -124,8 +128,8 @@ def _handle_webhook(request, provider: str) -> Response:
         )
 
     return Response(
-        {"status": "accepted"},
-        status=status.HTTP_201_CREATED,
+        {"status": "accepted", "event_id": str(event.id)},
+        status=status.HTTP_202_ACCEPTED,
     )
 
 

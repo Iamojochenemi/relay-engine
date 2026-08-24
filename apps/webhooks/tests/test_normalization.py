@@ -1,0 +1,154 @@
+from django.test import TestCase
+
+from apps.webhooks.models import WebhookEvent
+from apps.webhooks.services.normalization import (
+    NormalizedWebhookEvent,
+    normalize_paystack_event,
+)
+
+
+class NormalizedWebhookEventTest(TestCase):
+    """Tests for the NormalizedWebhookEvent dataclass."""
+
+    def test_fully_populated_instance(self):
+        event = NormalizedWebhookEvent(
+            provider="paystack",
+            event_type="charge.success",
+            provider_event_id="283498123",
+            resource_type="transaction",
+            reference="qzgbopkut8",
+            amount=50000,
+            currency="NGN",
+            data={"raw_field": "value"},
+        )
+
+        self.assertEqual(event.provider, "paystack")
+        self.assertEqual(event.event_type, "charge.success")
+        self.assertEqual(event.provider_event_id, "283498123")
+        self.assertEqual(event.resource_type, "transaction")
+        self.assertEqual(event.reference, "qzgbopkut8")
+        self.assertEqual(event.amount, 50000)
+        self.assertEqual(event.currency, "NGN")
+        self.assertEqual(event.data, {"raw_field": "value"})
+
+    def test_optional_fields_default_to_none(self):
+        event = NormalizedWebhookEvent(
+            provider="flutterwave",
+            event_type="charge.completed",
+            resource_type="transfer",
+            data={},
+        )
+
+        self.assertIsNone(event.provider_event_id)
+        self.assertIsNone(event.reference)
+        self.assertIsNone(event.amount)
+        self.assertIsNone(event.currency)
+
+    def test_data_field_stores_arbitrary_data(self):
+        nested = {
+            "customer": {"email": "[email protected]"},
+            "metadata": [1, 2, 3],
+            "flagged": False,
+        }
+        event = NormalizedWebhookEvent(
+            provider="paystack",
+            event_type="charge.success",
+            resource_type="transaction",
+            data=nested,
+        )
+
+        self.assertEqual(event.data["customer"]["email"], "[email protected]")
+        self.assertEqual(event.data["metadata"], [1, 2, 3])
+        self.assertFalse(event.data["flagged"])
+
+
+# ---------------------------------------------------------------------------
+# normalize_paystack_event
+# ---------------------------------------------------------------------------
+
+
+def _create_event(payload: dict) -> WebhookEvent:
+    """Helper to create a persisted Paystack WebhookEvent."""
+    return WebhookEvent.objects.create(
+        provider=WebhookEvent.Provider.PAYSTACK,
+        event_type=payload.get("event", "charge.success"),
+        idempotency_key="test-key",
+        payload=payload,
+    )
+
+
+class NormalizePaystackEventTest(TestCase):
+    """Tests for the Paystack normalizer."""
+
+    def test_charge_success_with_all_fields(self):
+        payload = {
+            "event": "charge.success",
+            "data": {
+                "id": 283498123,
+                "status": "success",
+                "reference": "qzgbopkut8",
+                "amount": 50000,
+                "currency": "NGN",
+                "customer": {"email": "[email protected]"},
+            },
+        }
+        event = _create_event(payload)
+        result = normalize_paystack_event(event)
+
+        self.assertEqual(result.provider, "paystack")
+        self.assertEqual(result.event_type, "charge.success")
+        self.assertEqual(result.resource_type, "transaction")
+        self.assertEqual(result.provider_event_id, "283498123")
+        self.assertEqual(result.reference, "qzgbopkut8")
+        self.assertEqual(result.amount, 50000)
+        self.assertEqual(result.currency, "NGN")
+        self.assertEqual(result.data["customer"]["email"], "[email protected]")
+
+    def test_missing_optional_fields(self):
+        payload = {
+            "event": "charge.success",
+            "data": {},
+        }
+        event = _create_event(payload)
+        result = normalize_paystack_event(event)
+
+        self.assertEqual(result.provider, "paystack")
+        self.assertEqual(result.event_type, "charge.success")
+        self.assertIsNone(result.provider_event_id)
+        self.assertIsNone(result.reference)
+        self.assertIsNone(result.amount)
+        self.assertIsNone(result.currency)
+        self.assertEqual(result.data, {})
+
+    def test_provider_event_id_converted_to_string(self):
+        payload = {
+            "event": "charge.success",
+            "data": {
+                "id": 12345,
+                "reference": "ref_abc",
+            },
+        }
+        event = _create_event(payload)
+        result = normalize_paystack_event(event)
+
+        self.assertIsInstance(result.provider_event_id, str)
+        self.assertEqual(result.provider_event_id, "12345")
+
+    def test_original_payload_data_preserved(self):
+        payload = {
+            "event": "charge.success",
+            "data": {
+                "id": 99,
+                "reference": "ref_99",
+                "amount": 1000,
+                "currency": "NGN",
+                "paid_at": "2026-01-15T10:30:00.000Z",
+                "metadata": {"custom_fields": []},
+            },
+        }
+        event = _create_event(payload)
+        result = normalize_paystack_event(event)
+
+        # All original data.* fields are present in the data dict
+        self.assertEqual(result.data["paid_at"], "2026-01-15T10:30:00.000Z")
+        self.assertEqual(result.data["metadata"]["custom_fields"], [])

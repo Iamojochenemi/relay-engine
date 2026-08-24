@@ -4,3 +4,7 @@ class IdempotencyKeyError(Exception):
 
 class SignatureConfigurationError(Exception):
     """Raised when a provider's signing secret is missing from the environment."""
+
+
+class WebhookProcessingError(Exception):
+    """Raised when webhook event processing fails."""

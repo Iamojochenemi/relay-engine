@@ -14,7 +14,7 @@ import json
 import os
 from unittest.mock import patch
 
-from django.test import TestCase
+from django.test import TestCase, TransactionTestCase
 from rest_framework import status
 from rest_framework.test import APIClient
 
@@ -115,7 +115,8 @@ class PaystackWebhookEndpointTest(TestCase):
 
     # --- Happy path ---
 
-    def test_valid_signed_webhook_creates_event(self):
+    @patch("apps.webhooks.views.process_webhook_event")
+    def test_valid_signed_webhook_creates_event(self, mock_task):
         """A correctly signed Paystack webhook creates a WebhookEvent."""
         body = _paystack_body()
         sig = _compute_paystack_signature(PAYSTACK_SECRET, body)
@@ -127,10 +128,12 @@ class PaystackWebhookEndpointTest(TestCase):
             HTTP_X_PAYSTACK_SIGNATURE=sig,
         )
 
-        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(response.status_code, status.HTTP_202_ACCEPTED)
         self.assertEqual(response.data["status"], "accepted")
+        self.assertIn("event_id", response.data)
 
         event = WebhookEvent.objects.get()
+        self.assertEqual(response.data["event_id"], str(event.id))
         expected_key = generate_idempotency_key(
             WebhookEvent.Provider.PAYSTACK,
             "charge.success",
@@ -141,6 +144,7 @@ class PaystackWebhookEndpointTest(TestCase):
         self.assertEqual(event.idempotency_key, expected_key)
         self.assertEqual(event.payload["data"]["id"], 283498123)
         self.assertEqual(event.status, WebhookEvent.Status.RECEIVED)
+        # Task will be dispatched via on_commit (verified in TransactionTestCase)
 
     def test_valid_event_has_correct_fields(self):
         """Created event populates all expected fields."""
@@ -206,7 +210,8 @@ class PaystackWebhookEndpointTest(TestCase):
 
     # --- Duplicate handling ---
 
-    def test_duplicate_webhook_returns_duplicate(self):
+    @patch("apps.webhooks.views.process_webhook_event")
+    def test_duplicate_webhook_returns_duplicate(self, mock_task):
         """Sending the same signed webhook twice returns duplicate."""
         body = _paystack_body()
         sig = _compute_paystack_signature(PAYSTACK_SECRET, body)
@@ -218,7 +223,7 @@ class PaystackWebhookEndpointTest(TestCase):
             content_type="application/json",
             HTTP_X_PAYSTACK_SIGNATURE=sig,
         )
-        self.assertEqual(response1.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(response1.status_code, status.HTTP_202_ACCEPTED)
 
         # Second request — duplicate
         response2 = self.client.post(
@@ -233,7 +238,8 @@ class PaystackWebhookEndpointTest(TestCase):
         # Only one event in the database
         self.assertEqual(WebhookEvent.objects.count(), 1)
 
-    def test_duplicate_does_not_create_second_record(self):
+    @patch("apps.webhooks.views.process_webhook_event")
+    def test_duplicate_does_not_create_second_record(self, mock_task):
         """Duplicate webhook leaves exactly one WebhookEvent."""
         body = _paystack_body()
         sig = _compute_paystack_signature(PAYSTACK_SECRET, body)
@@ -345,7 +351,8 @@ class PaystackWebhookEndpointTest(TestCase):
 
     # --- Response consistency ---
 
-    def test_accepted_response_format(self):
+    @patch("apps.webhooks.views.process_webhook_event")
+    def test_accepted_response_format(self, mock_task):
         """Accepted response has consistent format."""
         body = _paystack_body()
         sig = _compute_paystack_signature(PAYSTACK_SECRET, body)
@@ -357,7 +364,11 @@ class PaystackWebhookEndpointTest(TestCase):
             HTTP_X_PAYSTACK_SIGNATURE=sig,
         )
 
-        self.assertEqual(response.data, {"status": "accepted"})
+        self.assertEqual(response.data["status"], "accepted")
+        self.assertIn("event_id", response.data)
+        # Verify event_id is a valid UUID string
+        import uuid
+        uuid.UUID(response.data["event_id"])
 
     def test_duplicate_response_format(self):
         """Duplicate response has consistent format."""
@@ -402,7 +413,8 @@ class FlutterwaveWebhookEndpointTest(TestCase):
 
     # --- Happy path ---
 
-    def test_valid_signed_webhook_creates_event(self):
+    @patch("apps.webhooks.views.process_webhook_event")
+    def test_valid_signed_webhook_creates_event(self, mock_task):
         """A correctly signed Flutterwave webhook creates a WebhookEvent."""
         body = _flutterwave_body()
         sig = _compute_flutterwave_signature(FLUTTERWAVE_SECRET, body)
@@ -414,16 +426,19 @@ class FlutterwaveWebhookEndpointTest(TestCase):
             HTTP_FLUTTERWAVE_SIGNATURE=sig,
         )
 
-        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(response.status_code, status.HTTP_202_ACCEPTED)
         self.assertEqual(response.data["status"], "accepted")
+        self.assertIn("event_id", response.data)
 
         event = WebhookEvent.objects.get()
+        self.assertEqual(response.data["event_id"], str(event.id))
         self.assertEqual(event.provider, WebhookEvent.Provider.FLUTTERWAVE)
         self.assertEqual(event.event_type, "charge.completed")
         self.assertEqual(
             event.payload["data"]["id"], "chg_Hq4oBRTJ4r"
         )
         self.assertEqual(event.status, WebhookEvent.Status.RECEIVED)
+        # Task will be dispatched via on_commit (verified in TransactionTestCase)
 
     def test_valid_event_has_correct_fields(self):
         """Created event populates all expected fields."""
@@ -489,7 +504,8 @@ class FlutterwaveWebhookEndpointTest(TestCase):
 
     # --- Duplicate handling ---
 
-    def test_duplicate_webhook_returns_duplicate(self):
+    @patch("apps.webhooks.views.process_webhook_event")
+    def test_duplicate_webhook_returns_duplicate(self, mock_task):
         """Sending the same signed webhook twice returns duplicate."""
         body = _flutterwave_body()
         sig = _compute_flutterwave_signature(FLUTTERWAVE_SECRET, body)
@@ -501,7 +517,7 @@ class FlutterwaveWebhookEndpointTest(TestCase):
             content_type="application/json",
             HTTP_FLUTTERWAVE_SIGNATURE=sig,
         )
-        self.assertEqual(response1.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(response1.status_code, status.HTTP_202_ACCEPTED)
 
         # Second request — duplicate
         response2 = self.client.post(
@@ -610,7 +626,8 @@ class FlutterwaveWebhookEndpointTest(TestCase):
 
     # --- Response consistency ---
 
-    def test_accepted_response_format(self):
+    @patch("apps.webhooks.views.process_webhook_event")
+    def test_accepted_response_format(self, mock_task):
         body = _flutterwave_body()
         sig = _compute_flutterwave_signature(FLUTTERWAVE_SECRET, body)
 
@@ -621,7 +638,10 @@ class FlutterwaveWebhookEndpointTest(TestCase):
             HTTP_FLUTTERWAVE_SIGNATURE=sig,
         )
 
-        self.assertEqual(response.data, {"status": "accepted"})
+        self.assertEqual(response.data["status"], "accepted")
+        self.assertIn("event_id", response.data)
+        import uuid
+        uuid.UUID(response.data["event_id"])
 
     def test_duplicate_response_format(self):
         body = _flutterwave_body()
@@ -882,3 +902,87 @@ class ResponseConsistencyTest(TestCase):
         )
         response_str = json.dumps(response.data)
         self.assertNotIn("bad", response_str)
+
+
+# ===========================================================================
+# Task dispatch tests (TransactionTestCase)
+# ===========================================================================
+
+
+class WebhookTaskDispatchTest(TransactionTestCase):
+    """Verify that process_webhook_event is dispatched via on_commit.
+
+    Uses TransactionTestCase so that transaction.on_commit callbacks
+    actually fire (TestCase rolls back, so on_commit never executes).
+    """
+
+    def setUp(self):
+        self.client = APIClient()
+        self.patcher = patch.dict(
+            os.environ,
+            {
+                "PAYSTACK_SECRET_KEY": PAYSTACK_SECRET,
+                "FLUTTERWAVE_SECRET_HASH": FLUTTERWAVE_SECRET,
+            },
+        )
+        self.patcher.start()
+        self.addCleanup(self.patcher.stop)
+
+    @patch("apps.webhooks.views.process_webhook_event")
+    def test_paystack_dispatches_task_on_new_event(self, mock_task):
+        """A new Paystack event triggers process_webhook_event.delay."""
+        body = _paystack_body()
+        sig = _compute_paystack_signature(PAYSTACK_SECRET, body)
+
+        response = self.client.post(
+            "/api/v1/webhooks/paystack/",
+            data=body,
+            content_type="application/json",
+            HTTP_X_PAYSTACK_SIGNATURE=sig,
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_202_ACCEPTED)
+        event = WebhookEvent.objects.get()
+        mock_task.delay.assert_called_once_with(str(event.id))
+
+    @patch("apps.webhooks.views.process_webhook_event")
+    def test_flutterwave_dispatches_task_on_new_event(self, mock_task):
+        """A new Flutterwave event triggers process_webhook_event.delay."""
+        body = _flutterwave_body()
+        sig = _compute_flutterwave_signature(FLUTTERWAVE_SECRET, body)
+
+        response = self.client.post(
+            "/api/v1/webhooks/flutterwave/",
+            data=body,
+            content_type="application/json",
+            HTTP_FLUTTERWAVE_SIGNATURE=sig,
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_202_ACCEPTED)
+        event = WebhookEvent.objects.get()
+        mock_task.delay.assert_called_once_with(str(event.id))
+
+    @patch("apps.webhooks.views.process_webhook_event")
+    def test_duplicate_does_not_dispatch_task(self, mock_task):
+        """A duplicate webhook does NOT trigger a second task dispatch."""
+        body = _paystack_body()
+        sig = _compute_paystack_signature(PAYSTACK_SECRET, body)
+
+        # First request — accepted, task dispatched
+        self.client.post(
+            "/api/v1/webhooks/paystack/",
+            data=body,
+            content_type="application/json",
+            HTTP_X_PAYSTACK_SIGNATURE=sig,
+        )
+        self.assertEqual(mock_task.delay.call_count, 1)
+
+        # Second request — duplicate, no new task
+        self.client.post(
+            "/api/v1/webhooks/paystack/",
+            data=body,
+            content_type="application/json",
+            HTTP_X_PAYSTACK_SIGNATURE=sig,
+        )
+        self.assertEqual(mock_task.delay.call_count, 1)
+        self.assertEqual(WebhookEvent.objects.count(), 1)
