@@ -15,6 +15,7 @@ class WebhookEvent(models.Model):
         PROCESSING = "processing", "Processing"
         PROCESSED = "processed", "Processed"
         FAILED = "failed", "Failed"
+        DEAD_LETTER = "dead_letter", "Dead Letter"
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     provider = models.CharField(
@@ -58,6 +59,15 @@ class WebhookEvent(models.Model):
         null=True,
         blank=True,
         help_text="Processing failure information.",
+    )
+    retry_count = models.PositiveIntegerField(
+        default=0,
+        help_text="Number of processing retry attempts.",
+    )
+    failed_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        help_text="When processing permanently failed (FAILED or DEAD_LETTER).",
     )
 
     class Meta:

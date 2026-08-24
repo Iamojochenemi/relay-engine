@@ -78,6 +78,7 @@ def process_webhook_event(event: WebhookEvent) -> None:
 
     logger.info(
         "Normalized event %s: provider_event_id=%s, reference=%s",
+        normalized.event_type,
         normalized.provider_event_id,
         normalized.reference,
     )
