@@ -5,10 +5,10 @@ from __future__ import annotations
 import uuid
 from unittest.mock import patch
 
-from django.test import TestCase
+from django.test import TestCase, TransactionTestCase
 
 from apps.webhooks.exceptions import WebhookProcessingError
-from apps.webhooks.models import WebhookEvent
+from apps.webhooks.models import TransactionRecord, WebhookEvent
 from apps.webhooks.services.normalization import NormalizedWebhookEvent
 from apps.webhooks.services.processing import process_webhook_event
 
@@ -73,8 +73,9 @@ class ProcessWebhookEventTest(TestCase):
 class PaystackNormalizationIntegrationTest(TestCase):
     """Verify that a Paystack event triggers normalization."""
 
+    @patch("apps.webhooks.services.processing.dispatch")
     @patch("apps.webhooks.services.processing.normalize_paystack_event")
-    def test_paystack_event_calls_normalize(self, mock_normalize):
+    def test_paystack_event_calls_normalize(self, mock_normalize, mock_dispatch):
         """Processing a Paystack event calls normalize_paystack_event."""
         mock_normalize.return_value = NormalizedWebhookEvent(
             provider="paystack",
@@ -89,13 +90,15 @@ class PaystackNormalizationIntegrationTest(TestCase):
         mock_normalize.assert_called_once_with(event)
 
     @patch("apps.webhooks.services.processing.normalize_paystack_event")
-    def test_normalized_result_is_correct_type(self, mock_normalize):
+    @patch("apps.webhooks.services.processing.dispatch")
+    def test_normalized_result_is_correct_type(self, mock_dispatch, mock_normalize):
         """The normalizer returns a NormalizedWebhookEvent."""
         normalized = NormalizedWebhookEvent(
             provider="paystack",
             event_type="charge.success",
             resource_type="transaction",
             data={"id": 123},
+            original_event_id="fake-id",
             provider_event_id="123",
             reference="ref_abc",
         )
@@ -178,3 +181,168 @@ class DispatchIntegrationTest(TestCase):
             process_webhook_event(event)
 
         self.assertIn("no handler", str(ctx.exception))
+
+
+# ---------------------------------------------------------------------------
+# TransactionRecord integration tests
+# ---------------------------------------------------------------------------
+
+
+class TransactionRecordIntegrationTest(TransactionTestCase):
+    """Integration tests verifying TransactionRecord creation through the
+    full processing pipeline.
+
+    Uses TransactionTestCase so that transaction.on_commit callbacks
+    actually fire (TestCase rolls back, so on_commit never executes).
+    """
+
+    def test_paystack_charge_success_creates_transaction_record(self):
+        """Processing a Paystack charge.success creates a TransactionRecord."""
+        event = _create_event(
+            payload={
+                "event": "charge.success",
+                "data": {
+                    "id": 42,
+                    "reference": "ref_42",
+                    "amount": 10000,
+                    "currency": "NGN",
+                },
+            },
+        )
+
+        process_webhook_event(event)
+
+        record = TransactionRecord.objects.get()
+        self.assertEqual(record.webhook_event_id, event.id)
+        self.assertEqual(record.provider, "paystack")
+        self.assertEqual(record.provider_event_id, "42")
+        self.assertEqual(record.reference, "ref_42")
+        self.assertEqual(record.amount, 10000)
+        self.assertEqual(record.currency, "NGN")
+
+    def test_duplicate_webhook_does_not_create_second_record(self):
+        """A second webhook with the same provider_event_id is an
+        idempotent no-op — processing succeeds and no duplicate is created."""
+        payload = {
+            "event": "charge.success",
+            "data": {
+                "id": 42,
+                "reference": "ref_42",
+                "amount": 10000,
+                "currency": "NGN",
+            },
+        }
+        event1 = _create_event(payload=payload)
+
+        process_webhook_event(event1)
+        self.assertEqual(TransactionRecord.objects.count(), 1)
+
+        # Simulate a duplicate webhook delivery with the same provider_event_id
+        event2 = _create_event(payload=payload)
+
+        # Duplicate processing should succeed (idempotent no-op), not raise
+        process_webhook_event(event2)
+
+        # Still only one TransactionRecord
+        self.assertEqual(TransactionRecord.objects.count(), 1)
+
+    def test_duplicate_webhook_reaches_processed_status(self):
+        """A duplicate webhook delivery still reaches PROCESSED status."""
+        from apps.webhooks.tasks import process_webhook_event as task_process
+
+        payload = {
+            "event": "charge.success",
+            "data": {
+                "id": 42,
+                "reference": "ref_42",
+                "amount": 10000,
+                "currency": "NGN",
+            },
+        }
+
+        event1 = _create_event(payload=payload)
+        task_process(str(event1.id))
+
+        event1.refresh_from_db()
+        self.assertEqual(event1.status, WebhookEvent.Status.PROCESSED)
+        self.assertEqual(TransactionRecord.objects.count(), 1)
+
+        # Duplicate delivery via a new WebhookEvent (simulating a re-delivery)
+        event2 = _create_event(payload=payload)
+        task_process(str(event2.id))
+
+        event2.refresh_from_db()
+        # Duplicate also reaches PROCESSED — it's a successful no-op
+        self.assertEqual(event2.status, WebhookEvent.Status.PROCESSED)
+        # Still only one TransactionRecord
+        self.assertEqual(TransactionRecord.objects.count(), 1)
+
+    def test_transaction_record_rollback_on_handler_failure(self):
+        """If the handler raises before creating a TransactionRecord,
+        no partial record is left."""
+        event = _create_event(
+            payload={
+                "event": "charge.success",
+                "data": {
+                    "id": 42,
+                    "reference": "ref_42",
+                    "amount": 10000,
+                    "currency": "NGN",
+                },
+            },
+        )
+
+        # Patch the WebhookEvent lookup to raise, simulating a failure
+        # before the TransactionRecord is created
+        with patch(
+            "apps.webhooks.services.handlers.paystack.WebhookEvent.objects.get",
+            side_effect=WebhookEvent.DoesNotExist,
+        ):
+            with self.assertRaises(WebhookEvent.DoesNotExist):
+                process_webhook_event(event)
+
+        # No TransactionRecord should be created
+        self.assertEqual(TransactionRecord.objects.count(), 0)
+
+    def test_event_reaches_processed_after_transaction_record(self):
+        """After successful processing through the task, the WebhookEvent is PROCESSED."""
+        from apps.webhooks.tasks import process_webhook_event as task_process
+
+        event = _create_event(
+            payload={
+                "event": "charge.success",
+                "data": {
+                    "id": 42,
+                    "reference": "ref_42",
+                    "amount": 10000,
+                    "currency": "NGN",
+                },
+            },
+        )
+
+        task_process(str(event.id))
+
+        event.refresh_from_db()
+        self.assertEqual(event.status, WebhookEvent.Status.PROCESSED)
+        self.assertIsNotNone(event.processed_at)
+        self.assertEqual(TransactionRecord.objects.count(), 1)
+
+    def test_webhook_event_id_preserved_in_record(self):
+        """The TransactionRecord.webhook_event FK points to the correct event."""
+        event = _create_event(
+            payload={
+                "event": "charge.success",
+                "data": {
+                    "id": 42,
+                    "reference": "ref_42",
+                    "amount": 10000,
+                    "currency": "NGN",
+                },
+            },
+        )
+
+        process_webhook_event(event)
+
+        record = TransactionRecord.objects.get()
+        self.assertEqual(record.webhook_event_id, event.id)
+        self.assertIn(record, event.transaction_records.all())
