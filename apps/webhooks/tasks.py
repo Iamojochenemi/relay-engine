@@ -1,6 +1,7 @@
 import logging
 
 from celery import shared_task
+from django.db import transaction
 from django.utils import timezone
 
 from apps.webhooks.exceptions import RetryableWebhookError
@@ -33,28 +34,61 @@ def process_webhook_event(self, event_id: str):
 
     RetryableWebhookError triggers bounded retries with exponential
     backoff.  All other exceptions are treated as permanent failures.
+
+    Uses ``select_for_update()`` to acquire a row-level lock during the
+    RECEIVED → PROCESSING transition, preventing concurrent workers from
+    processing the same event simultaneously.
     """
     from apps.webhooks.models import WebhookEvent
 
+    # --- Phase 1: Acquire row lock and transition to PROCESSING ---
+    # The atomic block ensures the lock is held only for the state
+    # transition.  The lock is released when the block exits, which
+    # keeps the processing window short and avoids holding locks
+    # across network calls in the handler.
     try:
-        event = WebhookEvent.objects.get(pk=event_id)
+        with transaction.atomic():
+            event = WebhookEvent.objects.select_for_update().get(pk=event_id)
+
+            if event.status not in (
+                WebhookEvent.Status.RECEIVED,
+                WebhookEvent.Status.PROCESSING,
+            ):
+                logger.info(
+                    "process_webhook_event: event %s is in '%s' state, "
+                    "skipping.",
+                    event_id,
+                    event.status,
+                )
+                return
+
+            # Only transition if currently RECEIVED (first attempt).
+            # PROCESSING means a retry — status was already set.
+            if event.status == WebhookEvent.Status.RECEIVED:
+                event.status = WebhookEvent.Status.PROCESSING
+                event.save(update_fields=["status"])
     except WebhookEvent.DoesNotExist:
-        logger.warning("process_webhook_event: event %s not found, skipping.", event_id)
+        logger.warning(
+            "process_webhook_event: event %s not found, skipping.", event_id
+        )
         return
 
-    # Transition to PROCESSING
-    event.status = WebhookEvent.Status.PROCESSING
-    event.save(update_fields=["status"])
-
+    # --- Phase 2: Process outside the atomic block ---
+    # The lock is now released.  Processing happens outside the atomic
+    # block so that status saves (PROCESSED, FAILED, DEAD_LETTER) are
+    # committed independently.  If the worker crashes between phase 1
+    # and phase 2, the event remains PROCESSING; with CELERY_TASK_ACKS_LATE
+    # it will be re-queued and re-processed by another worker.
     try:
-        # Delegate business logic to the processing service.
         _process_event(event)
 
         # Success — transition to PROCESSED
         event.status = WebhookEvent.Status.PROCESSED
         event.processed_at = timezone.now()
         event.error_message = None
-        event.save(update_fields=["status", "processed_at", "error_message"])
+        event.save(
+            update_fields=["status", "processed_at", "error_message"]
+        )
 
     except RetryableWebhookError as exc:
         # Transient failure — retry with exponential backoff.
@@ -66,12 +100,19 @@ def process_webhook_event(self, event_id: str):
             logger.warning(
                 "process_webhook_event: retries exhausted for event %s "
                 "(attempt %d/%d), marking DEAD_LETTER",
-                event_id, event.retry_count, MAX_RETRIES,
+                event_id,
+                event.retry_count,
+                MAX_RETRIES,
             )
             event.status = WebhookEvent.Status.DEAD_LETTER
             event.failed_at = timezone.now()
             event.save(
-                update_fields=["status", "retry_count", "error_message", "failed_at"]
+                update_fields=[
+                    "status",
+                    "retry_count",
+                    "error_message",
+                    "failed_at",
+                ]
             )
             return
 
@@ -79,7 +120,10 @@ def process_webhook_event(self, event_id: str):
         logger.warning(
             "process_webhook_event: retryable failure for event %s "
             "(attempt %d/%d): %s",
-            event_id, event.retry_count, MAX_RETRIES, exc,
+            event_id,
+            event.retry_count,
+            MAX_RETRIES,
+            exc,
         )
         event.save(update_fields=["retry_count", "error_message"])
 
@@ -88,9 +132,14 @@ def process_webhook_event(self, event_id: str):
 
     except Exception as exc:
         # Permanent failure — no retry.
-        logger.exception("process_webhook_event: permanent failure for event %s", event_id)
+        logger.exception(
+            "process_webhook_event: permanent failure for event %s",
+            event_id,
+        )
         event.status = WebhookEvent.Status.FAILED
         event.error_message = str(exc)
         event.failed_at = timezone.now()
-        event.save(update_fields=["status", "error_message", "failed_at"])
+        event.save(
+            update_fields=["status", "error_message", "failed_at"]
+        )
         raise

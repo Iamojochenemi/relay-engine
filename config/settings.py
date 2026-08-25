@@ -20,6 +20,19 @@ DEBUG = os.getenv("DJANGO_DEBUG", "False").lower() in ("true", "1", "yes")
 
 ALLOWED_HOSTS = os.getenv("DJANGO_ALLOWED_HOSTS", "localhost,127.0.0.1").split(",")
 
+# Security headers (only effective when DEBUG=False)
+if not DEBUG:
+    SECURE_BROWSER_XSS_FILTER = True
+    SECURE_CONTENT_TYPE_NOSNIFF = True
+    X_FRAME_OPTIONS = "DENY"
+
+# CSRF exempt for webhook endpoints — these use provider signature
+# verification instead of CSRF tokens.
+CSRF_EXEMPT_URLS = [
+    r"^api/v1/webhooks/paystack/",
+    r"^api/v1/webhooks/flutterwave/",
+]
+
 # Application definition
 INSTALLED_APPS = [
     "django.contrib.admin",
@@ -30,6 +43,7 @@ INSTALLED_APPS = [
     "django.contrib.staticfiles",
     # Third-party
     "rest_framework",
+    "django_celery_results",
     # Local
     "apps.webhooks",
 ]
@@ -104,8 +118,16 @@ REST_FRAMEWORK = {
 
 # Celery
 CELERY_BROKER_URL = os.getenv("CELERY_BROKER_URL", "redis://localhost:6379/0")
-CELERY_RESULT_BACKEND = os.getenv("CELERY_RESULT_BACKEND", "redis://localhost:6379/0")
 CELERY_ACCEPT_CONTENT = ["json"]
 CELERY_TASK_SERIALIZER = "json"
 CELERY_RESULT_SERIALIZER = "json"
 CELERY_TIMEZONE = TIME_ZONE
+
+# Ack tasks after execution, not before — prevents lost tasks on worker crash.
+CELERY_TASK_ACKS_LATE = True
+
+# Reject tasks when worker disconnects so they are requeued.
+CELERY_TASK_REJECT_ON_WORKER_LOST = True
+
+# Use database-backed result backend for durability (survives Redis restarts).
+CELERY_RESULT_BACKEND = os.getenv("CELERY_RESULT_BACKEND", "django-db")

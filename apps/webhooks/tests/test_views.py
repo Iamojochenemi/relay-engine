@@ -14,6 +14,7 @@ import json
 import os
 from unittest.mock import patch
 
+from django.contrib.auth.models import User
 from django.test import TestCase, TransactionTestCase
 from rest_framework import status
 from rest_framework.test import APIClient
@@ -998,6 +999,10 @@ class RecoverWebhookEventEndpointTest(TestCase):
 
     def setUp(self):
         self.client = APIClient()
+        self.user = User.objects.create_user(
+            username="testuser", password="testpass"
+        )
+        self.client.force_authenticate(user=self.user)
 
     def _create_dead_letter_event(self, **kwargs):
         """Create a WebhookEvent in DEAD_LETTER state."""
@@ -1135,3 +1140,22 @@ class RecoverWebhookEventEndpointTest(TestCase):
         event = self._create_dead_letter_event()
         response = self.client.delete(self._url(event.id))
         self.assertEqual(response.status_code, status.HTTP_405_METHOD_NOT_ALLOWED)
+
+    # --- Authentication ---
+
+    def test_unauthenticated_request_returns_403(self):
+        """Unauthenticated access to the recovery endpoint is denied."""
+        unauth_client = APIClient()
+        event = self._create_dead_letter_event()
+
+        response = unauth_client.post(self._url(event.id))
+
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_authenticated_user_can_recover(self):
+        """An authenticated user can recover a dead-lettered event."""
+        event = self._create_dead_letter_event()
+
+        response = self.client.post(self._url(event.id))
+
+        self.assertEqual(response.status_code, status.HTTP_202_ACCEPTED)

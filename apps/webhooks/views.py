@@ -21,7 +21,7 @@ import logging
 from django.db import IntegrityError, transaction
 from rest_framework import status
 from rest_framework.decorators import api_view, permission_classes
-from rest_framework.permissions import AllowAny
+from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 
 from apps.webhooks.exceptions import (
@@ -110,9 +110,22 @@ def _handle_webhook(request, provider: str) -> Response:
                 payload=payload,
                 # status defaults to RECEIVED via the model
             )
-            transaction.on_commit(
-                lambda: process_webhook_event.delay(str(event.id))
-            )
+
+            def _dispatch_task():
+                try:
+                    process_webhook_event.delay(str(event.id))
+                except Exception:
+                    # Redis/Broker unavailable at commit time — event is
+                    # persisted but will not be processed automatically.
+                    # Log loudly so ops can intervene or manually recover.
+                    logger.exception(
+                        "Failed to dispatch task for event %s after commit. "
+                        "The event is persisted but will not be processed "
+                        "until manually recovered or re-dispatched.",
+                        event.id,
+                    )
+
+            transaction.on_commit(_dispatch_task)
     except IntegrityError:
         # UniqueConstraint on (provider, idempotency_key) — this is a duplicate.
         # The constraint is the final guard against race-condition duplicates.
@@ -150,7 +163,7 @@ def flutterwave_webhook(request):
 
 
 @api_view(["POST"])
-@permission_classes([AllowAny])
+@permission_classes([IsAuthenticated])
 def recover_webhook_event(request, event_id):
     """Recover a dead-lettered WebhookEvent and requeue for processing.
 
