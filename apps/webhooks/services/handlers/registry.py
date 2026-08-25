@@ -10,7 +10,7 @@ import logging
 from typing import Callable
 
 from apps.webhooks.exceptions import WebhookProcessingError
-from apps.webhooks.services.handlers import paystack
+from apps.webhooks.services.handlers import flutterwave, paystack
 from apps.webhooks.services.normalization import NormalizedWebhookEvent
 
 logger = logging.getLogger(__name__)
@@ -19,6 +19,7 @@ logger = logging.getLogger(__name__)
 # Each handler signature: (NormalizedWebhookEvent) -> None
 _HANDLERS: dict[tuple[str, str], Callable[[NormalizedWebhookEvent], None]] = {
     ("paystack", "charge.success"): paystack.handle_charge_success,
+    ("flutterwave", "charge.completed"): flutterwave.handle_charge_completed,
 }
 
 

@@ -3,6 +3,7 @@ from django.test import TestCase
 from apps.webhooks.models import WebhookEvent
 from apps.webhooks.services.normalization import (
     NormalizedWebhookEvent,
+    normalize_flutterwave_event,
     normalize_paystack_event,
 )
 
@@ -175,3 +176,127 @@ class NormalizePaystackEventTest(TestCase):
             data={},
         )
         self.assertIsNone(event.original_event_id)
+
+
+# ---------------------------------------------------------------------------
+# normalize_flutterwave_event
+# ---------------------------------------------------------------------------
+
+
+def _create_flutterwave_event(payload: dict) -> WebhookEvent:
+    """Helper to create a persisted Flutterwave WebhookEvent."""
+    return WebhookEvent.objects.create(
+        provider=WebhookEvent.Provider.FLUTTERWAVE,
+        event_type=payload.get("type", "charge.completed"),
+        idempotency_key="test-key-fw",
+        payload=payload,
+    )
+
+
+FLUTTERWAVE_CHARGE_COMPLETED = {
+    "id": "wbk_W5p6ktwU0jQ8RO4By860",
+    "type": "charge.completed",
+    "timestamp": 1735116884019,
+    "data": {
+        "id": "chg_Hq4oBRTJ4r",
+        "status": "succeeded",
+        "reference": "49c3c6f5-aedd-4443-9eb4-92c51758f04a",
+        "amount": 2500,
+        "currency": "KES",
+        "customer": {
+            "id": "cus_csm0pcQim4",
+            "email": "[email protected]",
+        },
+    },
+}
+
+
+class NormalizeFlutterwaveEventTest(TestCase):
+    """Tests for the Flutterwave normalizer."""
+
+    def test_charge_completed_with_all_fields(self):
+        event = _create_flutterwave_event(FLUTTERWAVE_CHARGE_COMPLETED)
+        result = normalize_flutterwave_event(event)
+
+        self.assertEqual(result.provider, "flutterwave")
+        self.assertEqual(result.event_type, "charge.completed")
+        self.assertEqual(result.resource_type, "transaction")
+        self.assertEqual(result.provider_event_id, "chg_Hq4oBRTJ4r")
+        self.assertEqual(
+            result.reference, "49c3c6f5-aedd-4443-9eb4-92c51758f04a"
+        )
+        self.assertEqual(result.amount, 2500)
+        self.assertEqual(result.currency, "KES")
+        self.assertEqual(
+            result.data["customer"]["email"], "[email protected]"
+        )
+
+    def test_original_event_id_is_webhook_event_id(self):
+        """original_event_id is the UUID of the WebhookEvent, not the provider event."""
+        event = _create_flutterwave_event(FLUTTERWAVE_CHARGE_COMPLETED)
+        result = normalize_flutterwave_event(event)
+
+        self.assertEqual(result.original_event_id, str(event.id))
+        # It must NOT be the provider's charge ID
+        self.assertNotEqual(result.original_event_id, result.provider_event_id)
+
+    def test_webhook_level_id_not_used_as_provider_event_id(self):
+        """The top-level 'id' in Flutterwave is the webhook delivery ID.
+
+        It must NOT be confused with data.id which is the transaction ID.
+        """
+        event = _create_flutterwave_event(FLUTTERWAVE_CHARGE_COMPLETED)
+        result = normalize_flutterwave_event(event)
+
+        # provider_event_id should be the charge ID, not the webhook ID
+        self.assertEqual(result.provider_event_id, "chg_Hq4oBRTJ4r")
+        self.assertNotEqual(result.provider_event_id, "wbk_W5p6ktwU0jQ8RO4By860")
+
+    def test_missing_optional_fields(self):
+        payload = {
+            "type": "charge.completed",
+            "data": {},
+        }
+        event = _create_flutterwave_event(payload)
+        result = normalize_flutterwave_event(event)
+
+        self.assertEqual(result.provider, "flutterwave")
+        self.assertEqual(result.event_type, "charge.completed")
+        self.assertIsNone(result.provider_event_id)
+        self.assertIsNone(result.reference)
+        self.assertIsNone(result.amount)
+        self.assertIsNone(result.currency)
+        self.assertEqual(result.data, {})
+
+    def test_provider_event_id_converted_to_string(self):
+        payload = {
+            "type": "charge.completed",
+            "data": {
+                "id": 12345,
+                "reference": "ref_abc",
+            },
+        }
+        event = _create_flutterwave_event(payload)
+        result = normalize_flutterwave_event(event)
+
+        self.assertIsInstance(result.provider_event_id, str)
+        self.assertEqual(result.provider_event_id, "12345")
+
+    def test_original_payload_data_preserved(self):
+        payload = {
+            "type": "charge.completed",
+            "data": {
+                "id": "chg_99",
+                "reference": "ref_99",
+                "amount": 1000,
+                "currency": "NGN",
+                "paid_at": "2026-01-15T10:30:00.000Z",
+                "metadata": {"custom_fields": []},
+            },
+        }
+        event = _create_flutterwave_event(payload)
+        result = normalize_flutterwave_event(event)
+
+        # All original data.* fields are present in the data dict
+        self.assertEqual(result.data["paid_at"], "2026-01-15T10:30:00.000Z")
+        self.assertEqual(result.data["metadata"]["custom_fields"], [])

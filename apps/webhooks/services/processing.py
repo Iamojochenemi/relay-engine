@@ -29,6 +29,7 @@ from apps.webhooks.models import WebhookEvent
 from apps.webhooks.services.handlers import dispatch
 from apps.webhooks.services.normalization import (
     NormalizedWebhookEvent,
+    normalize_flutterwave_event,
     normalize_paystack_event,
 )
 
@@ -107,6 +108,7 @@ def _normalize(event: WebhookEvent) -> NormalizedWebhookEvent:
     """
     normalizers: dict[str, Any] = {
         WebhookEvent.Provider.PAYSTACK: normalize_paystack_event,
+        WebhookEvent.Provider.FLUTTERWAVE: normalize_flutterwave_event,
     }
 
     normalizer = normalizers.get(event.provider)
