@@ -27,9 +27,11 @@ from rest_framework.response import Response
 from apps.webhooks.exceptions import (
     IdempotencyKeyError,
     SignatureConfigurationError,
+    WebhookRecoveryError,
 )
 from apps.webhooks.models import WebhookEvent
 from apps.webhooks.services.idempotency import generate_idempotency_key
+from apps.webhooks.services.recovery import recover_and_dispatch
 from apps.webhooks.services.signature import verify_webhook_signature
 from apps.webhooks.tasks import process_webhook_event
 
@@ -145,3 +147,36 @@ def paystack_webhook(request):
 def flutterwave_webhook(request):
     """Receive and validate a Flutterwave webhook."""
     return _handle_webhook(request, WebhookEvent.Provider.FLUTTERWAVE)
+
+
+@api_view(["POST"])
+@permission_classes([AllowAny])
+def recover_webhook_event(request, event_id):
+    """Recover a dead-lettered WebhookEvent and requeue for processing.
+
+    POST /api/v1/webhooks/events/<event_id>/recover/
+
+    Looks up the event by UUID, validates it is in DEAD_LETTER state,
+    resets it to RECEIVED, and dispatches the Celery processing task.
+    """
+    try:
+        event = WebhookEvent.objects.get(pk=event_id)
+    except WebhookEvent.DoesNotExist:
+        return Response(
+            {"detail": "Event not found."},
+            status=status.HTTP_404_NOT_FOUND,
+        )
+
+    try:
+        recover_and_dispatch(event)
+    except WebhookRecoveryError as exc:
+        return Response(
+            {"detail": str(exc)},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    event.refresh_from_db()
+    return Response(
+        {"status": "recovered", "event_id": str(event.id), "event_status": event.status},
+        status=status.HTTP_202_ACCEPTED,
+    )

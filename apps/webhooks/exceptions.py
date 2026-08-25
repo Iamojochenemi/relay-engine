@@ -20,3 +20,11 @@ class RetryableWebhookError(Exception):
     This signals a retryable error.  The Celery task will schedule
     a retry with exponential backoff up to the configured maximum.
     """
+
+
+class WebhookRecoveryError(Exception):
+    """Raised when a webhook event cannot be recovered.
+
+    This signals that the event is not in a recoverable state
+    (i.e. not DEAD_LETTER) or that recovery otherwise failed.
+    """

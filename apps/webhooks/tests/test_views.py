@@ -986,3 +986,152 @@ class WebhookTaskDispatchTest(TransactionTestCase):
         )
         self.assertEqual(mock_task.delay.call_count, 1)
         self.assertEqual(WebhookEvent.objects.count(), 1)
+
+
+# ===========================================================================
+# Dead-letter recovery endpoint tests
+# ===========================================================================
+
+
+class RecoverWebhookEventEndpointTest(TestCase):
+    """Tests for POST /api/v1/webhooks/events/<event_id>/recover/"""
+
+    def setUp(self):
+        self.client = APIClient()
+
+    def _create_dead_letter_event(self, **kwargs):
+        """Create a WebhookEvent in DEAD_LETTER state."""
+        defaults = {
+            "provider": WebhookEvent.Provider.PAYSTACK,
+            "event_type": "charge.success",
+            "idempotency_key": os.urandom(16).hex(),
+            "payload": {"event": "charge.success", "data": {"id": 1}},
+            "status": WebhookEvent.Status.DEAD_LETTER,
+            "retry_count": 3,
+            "error_message": "timeout",
+        }
+        defaults.update(kwargs)
+        return WebhookEvent.objects.create(**defaults)
+
+    def _url(self, event_id):
+        return f"/api/v1/webhooks/events/{event_id}/recover/"
+
+    # --- Successful recovery ---
+
+    def test_successful_recovery_returns_202(self):
+        """A DEAD_LETTER event is recovered and returns 202 ACCEPTED."""
+        event = self._create_dead_letter_event()
+
+        response = self.client.post(self._url(event.id))
+
+        self.assertEqual(response.status_code, status.HTTP_202_ACCEPTED)
+        self.assertEqual(response.data["status"], "recovered")
+        self.assertEqual(response.data["event_id"], str(event.id))
+        self.assertEqual(response.data["event_status"], WebhookEvent.Status.RECEIVED)
+
+    def test_successful_recovery_resets_event_fields(self):
+        """Recovery resets retry_count, error_message, and failed_at."""
+        event = self._create_dead_letter_event()
+
+        self.client.post(self._url(event.id))
+
+        event.refresh_from_db()
+        self.assertEqual(event.status, WebhookEvent.Status.RECEIVED)
+        self.assertEqual(event.retry_count, 0)
+        self.assertIsNone(event.error_message)
+        self.assertIsNone(event.failed_at)
+        self.assertIsNone(event.processed_at)
+
+    @patch("apps.webhooks.tasks.process_webhook_event")
+    def test_successful_recovery_dispatches_celery_task(self, mock_task):
+        """Recovery triggers process_webhook_event.delay with the event ID."""
+        event = self._create_dead_letter_event()
+
+        self.client.post(self._url(event.id))
+
+        mock_task.delay.assert_called_once_with(str(event.id))
+
+    def test_response_contains_event_id(self):
+        """The response includes the event_id as a UUID string."""
+        import uuid as uuid_mod
+        event = self._create_dead_letter_event()
+
+        response = self.client.post(self._url(event.id))
+
+        self.assertIn("event_id", response.data)
+        uuid_mod.UUID(response.data["event_id"])
+
+    # --- Non-existent event ---
+
+    def test_nonexistent_event_returns_404(self):
+        """A non-existent event ID returns 404 Not Found."""
+        fake_id = "00000000-0000-0000-0000-000000000000"
+
+        response = self.client.post(self._url(fake_id))
+
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+        self.assertIn("detail", response.data)
+
+    # --- Non-dead-letter events ---
+
+    def test_received_event_returns_400(self):
+        """A RECEIVED event cannot be recovered — returns 400."""
+        event = self._create_dead_letter_event(status=WebhookEvent.Status.RECEIVED)
+
+        response = self.client.post(self._url(event.id))
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("detail", response.data)
+        self.assertIn("dead_letter", response.data["detail"].lower())
+
+    def test_processing_event_returns_400(self):
+        """A PROCESSING event cannot be recovered — returns 400."""
+        event = self._create_dead_letter_event(status=WebhookEvent.Status.PROCESSING)
+
+        response = self.client.post(self._url(event.id))
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_processed_event_returns_400(self):
+        """A PROCESSED event cannot be recovered — returns 400."""
+        event = self._create_dead_letter_event(status=WebhookEvent.Status.PROCESSED)
+
+        response = self.client.post(self._url(event.id))
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_failed_event_returns_400(self):
+        """A FAILED event cannot be recovered (only DEAD_LETTER) — returns 400."""
+        event = self._create_dead_letter_event(status=WebhookEvent.Status.FAILED)
+
+        response = self.client.post(self._url(event.id))
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+    @patch("apps.webhooks.tasks.process_webhook_event")
+    def test_400_does_not_dispatch_task(self, mock_task):
+        """Recovery failure does not trigger Celery dispatch."""
+        event = self._create_dead_letter_event(status=WebhookEvent.Status.RECEIVED)
+
+        self.client.post(self._url(event.id))
+        mock_task.delay.assert_not_called()
+
+    # --- HTTP method restrictions ---
+
+    def test_get_rejected(self):
+        """GET requests are rejected."""
+        event = self._create_dead_letter_event()
+        response = self.client.get(self._url(event.id))
+        self.assertEqual(response.status_code, status.HTTP_405_METHOD_NOT_ALLOWED)
+
+    def test_put_rejected(self):
+        """PUT requests are rejected."""
+        event = self._create_dead_letter_event()
+        response = self.client.put(self._url(event.id), data=b"{}", content_type="application/json")
+        self.assertEqual(response.status_code, status.HTTP_405_METHOD_NOT_ALLOWED)
+
+    def test_delete_rejected(self):
+        """DELETE requests are rejected."""
+        event = self._create_dead_letter_event()
+        response = self.client.delete(self._url(event.id))
+        self.assertEqual(response.status_code, status.HTTP_405_METHOD_NOT_ALLOWED)

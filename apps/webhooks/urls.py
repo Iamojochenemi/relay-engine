@@ -1,6 +1,10 @@
 from django.urls import path
 
-from apps.webhooks.views import flutterwave_webhook, paystack_webhook
+from apps.webhooks.views import (
+    flutterwave_webhook,
+    paystack_webhook,
+    recover_webhook_event,
+)
 
 urlpatterns = [
     path(
@@ -12,5 +16,10 @@ urlpatterns = [
         "webhooks/flutterwave/",
         flutterwave_webhook,
         name="webhook-flutterwave",
+    ),
+    path(
+        "webhooks/events/<uuid:event_id>/recover/",
+        recover_webhook_event,
+        name="webhook-event-recover",
     ),
 ]
