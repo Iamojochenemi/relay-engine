@@ -86,3 +86,67 @@ class WebhookEvent(models.Model):
 
     def __str__(self):
         return f"[{self.provider}] {self.event_type} ({self.status})"
+
+
+class TransactionRecord(models.Model):
+    """Durable record of a successfully processed transaction.
+
+    Created by provider-specific handlers when a webhook event is
+    successfully processed.  The unique constraint on
+    ``(provider, provider_event_id)`` prevents duplicate business
+    effects from duplicate webhook deliveries.
+    """
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    webhook_event = models.ForeignKey(
+        WebhookEvent,
+        on_delete=models.PROTECT,
+        related_name="transaction_records",
+        help_text="The WebhookEvent that produced this record.",
+    )
+    provider = models.CharField(
+        max_length=50,
+        choices=WebhookEvent.Provider.choices,
+        help_text="Payment provider that sent the original webhook.",
+    )
+    provider_event_id = models.CharField(
+        max_length=255,
+        help_text="Provider's unique event/transaction identifier.",
+    )
+    reference = models.CharField(
+        max_length=255,
+        null=True,
+        blank=True,
+        help_text="Provider's payment reference, if available.",
+    )
+    amount = models.BigIntegerField(
+        null=True,
+        blank=True,
+        help_text="Transaction amount in the smallest currency unit.",
+    )
+    currency = models.CharField(
+        max_length=10,
+        null=True,
+        blank=True,
+        help_text="ISO 4217 currency code.",
+    )
+    created_at = models.DateTimeField(
+        auto_now_add=True,
+        help_text="When this record was created.",
+    )
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["provider", "provider_event_id"],
+                name="uniq_transaction_provider_event_id",
+            ),
+        ]
+        indexes = [
+            models.Index(fields=["provider"], name="idx_transaction_provider"),
+            models.Index(fields=["reference"], name="idx_transaction_reference"),
+        ]
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"TransactionRecord({self.provider}, {self.provider_event_id})"

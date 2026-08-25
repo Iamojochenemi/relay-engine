@@ -152,3 +152,26 @@ class NormalizePaystackEventTest(TestCase):
         # All original data.* fields are present in the data dict
         self.assertEqual(result.data["paid_at"], "2026-01-15T10:30:00.000Z")
         self.assertEqual(result.data["metadata"]["custom_fields"], [])
+
+    def test_original_event_id_is_webhook_event_id(self):
+        """original_event_id is the UUID of the WebhookEvent, not the provider event."""
+        payload = {
+            "event": "charge.success",
+            "data": {"id": 42, "reference": "ref_42"},
+        }
+        event = _create_event(payload)
+        result = normalize_paystack_event(event)
+
+        self.assertEqual(result.original_event_id, str(event.id))
+        # It must NOT be the provider's event ID
+        self.assertNotEqual(result.original_event_id, result.provider_event_id)
+
+    def test_original_event_id_defaults_to_none(self):
+        """NormalizedWebhookEvent.original_event_id defaults to None."""
+        event = NormalizedWebhookEvent(
+            provider="paystack",
+            event_type="charge.success",
+            resource_type="transaction",
+            data={},
+        )
+        self.assertIsNone(event.original_event_id)

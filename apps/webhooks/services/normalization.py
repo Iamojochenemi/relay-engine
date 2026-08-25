@@ -28,6 +28,7 @@ def normalize_paystack_event(event: WebhookEvent) -> NormalizedWebhookEvent:
         event_type=event.event_type,
         resource_type="transaction",
         data=data,
+        original_event_id=str(event.id),
         provider_event_id=provider_event_id,
         reference=data.get("reference"),
         amount=data.get("amount"),
@@ -47,6 +48,7 @@ class NormalizedWebhookEvent:
     event_type: str
     resource_type: str
     data: dict
+    original_event_id: str | None = None
     provider_event_id: str | None = None
     reference: str | None = None
     amount: int | None = None
