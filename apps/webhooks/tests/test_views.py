@@ -14,8 +14,10 @@ import json
 import os
 from unittest.mock import patch
 
+import django.core.cache
+
 from django.contrib.auth.models import User
-from django.test import TestCase, TransactionTestCase
+from django.test import TestCase, TransactionTestCase, override_settings
 from rest_framework import status
 from rest_framework.test import APIClient
 
@@ -1159,3 +1161,139 @@ class RecoverWebhookEventEndpointTest(TestCase):
         response = self.client.post(self._url(event.id))
 
         self.assertEqual(response.status_code, status.HTTP_202_ACCEPTED)
+
+
+# ===========================================================================
+# Rate limiting tests
+# ===========================================================================
+
+
+def _sign_paystack(payload_bytes):
+    """Return a valid Paystack signature for the given raw bytes."""
+    return hmac.new(
+        PAYSTACK_SECRET.encode(), payload_bytes, hashlib.sha512
+    ).hexdigest()
+
+
+def _sign_flutterwave(payload_bytes):
+    """Return a valid Flutterwave signature for the given raw bytes."""
+    return base64.b64encode(
+        hmac.new(
+            FLUTTERWAVE_SECRET.encode(), payload_bytes, hashlib.sha256
+        ).digest()
+    ).decode()
+
+
+@override_settings(WEBHOOK_INGESTION_RATE="3/minute")
+class WebhookIngestionThrottleTest(TestCase):
+    """Verify that the WebhookIngestionThrottle protects ingestion endpoints."""
+
+    def setUp(self):
+        self.client = APIClient()
+        self.cache = django.core.cache.caches["default"]
+        self.cache.clear()
+
+    def _post_paystack(self):
+        """Send a validly signed Paystack webhook and return the response."""
+        payload_bytes = json.dumps(PAYSTACK_PAYLOAD).encode()
+        sig = _sign_paystack(payload_bytes)
+        with patch.dict(
+            os.environ, {"PAYSTACK_SECRET_KEY": PAYSTACK_SECRET}
+        ):
+            return self.client.post(
+                "/api/v1/webhooks/paystack/",
+                data=payload_bytes,
+                content_type="application/json",
+                HTTP_X_PAYSTACK_SIGNATURE=sig,
+            )
+
+    def _post_flutterwave(self):
+        """Send a validly signed Flutterwave webhook and return the response."""
+        payload_bytes = json.dumps(FLUTTERWAVE_PAYLOAD).encode()
+        sig = _sign_flutterwave(payload_bytes)
+        with patch.dict(
+            os.environ, {"FLUTTERWAVE_SECRET_HASH": FLUTTERWAVE_SECRET}
+        ):
+            return self.client.post(
+                "/api/v1/webhooks/flutterwave/",
+                data=payload_bytes,
+                content_type="application/json",
+                HTTP_FLUTTERWAVE_SIGNATURE=sig,
+            )
+
+    # --- Happy path: requests under the limit succeed ---
+
+    def test_requests_under_limit_are_accepted(self):
+        """Requests below the throttle limit return 202 or 200."""
+        for _ in range(3):
+            response = self._post_paystack()
+            self.assertIn(
+                response.status_code,
+                [status.HTTP_202_ACCEPTED, status.HTTP_200_OK],
+            )
+
+    # --- Exceeding the limit returns 429 ---
+
+    def test_exceeding_limit_returns_429(self):
+        """Requests beyond the throttle limit receive 429 Too Many Requests."""
+        for _ in range(3):
+            self._post_paystack()
+
+        response = self._post_paystack()
+        self.assertEqual(response.status_code, status.HTTP_429_TOO_MANY_REQUESTS)
+
+    # --- Throttle applies to both providers ---
+
+    def test_throttle_applies_to_flutterwave(self):
+        """The Flutterwave ingestion endpoint is also throttled."""
+        for _ in range(3):
+            self._post_flutterwave()
+
+        response = self._post_flutterwave()
+        self.assertEqual(response.status_code, status.HTTP_429_TOO_MANY_REQUESTS)
+
+    # --- Unrelated endpoints are NOT throttled ---
+
+    def test_health_endpoint_not_throttled(self):
+        """The /health/ endpoint is not affected by webhook throttling."""
+        for _ in range(10):
+            response = self.client.get("/health/")
+            self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+    def test_recovery_endpoint_not_throttled(self):
+        """The recovery endpoint is not affected by webhook throttling."""
+        user = User.objects.create_user(username="throttle_test", password="pass")
+        self.client.force_authenticate(user=user)
+        fake_id = "00000000-0000-0000-0000-000000000000"
+
+        for _ in range(10):
+            response = self.client.post(
+                f"/api/v1/webhooks/events/{fake_id}/recover/"
+            )
+            # 404 (not found) is fine — the point is no429
+            self.assertNotEqual(
+                response.status_code, status.HTTP_429_TOO_MANY_REQUESTS
+            )
+
+    # --- 429 response contains Retry-After header ---
+
+    def test_429_response_has_retry_after(self):
+        """A throttled response includes a Retry-After header."""
+        for _ in range(3):
+            self._post_paystack()
+
+        response = self._post_paystack()
+        self.assertEqual(response.status_code, status.HTTP_429_TOO_MANY_REQUESTS)
+        self.assertIn("Retry-After", response.headers)
+
+    # --- Cross-provider sharing ---
+
+    def test_throttle_shares_bucket_across_providers(self):
+        """Paystack and Flutterwave share the same IP-based throttle bucket."""
+        # Exhaust the bucket with Paystack requests
+        for _ in range(3):
+            self._post_paystack()
+
+        # Flutterwave is also throttled (same IP, same scope)
+        response = self._post_flutterwave()
+        self.assertEqual(response.status_code, status.HTTP_429_TOO_MANY_REQUESTS)

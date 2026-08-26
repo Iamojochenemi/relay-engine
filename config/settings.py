@@ -90,6 +90,17 @@ DATABASES = {
     }
 }
 
+# Cache — Redis-backed for shared throttle state across workers.
+# DB 1 keeps cache data separate from the Celery broker (DB 0).
+REDIS_CACHE_URL = os.getenv("REDIS_CACHE_URL", "redis://localhost:6379/1")
+
+CACHES = {
+    "default": {
+        "BACKEND": "django.core.cache.backends.redis.RedisCache",
+        "LOCATION": REDIS_CACHE_URL,
+    },
+}
+
 # Password validation
 AUTH_PASSWORD_VALIDATORS = [
     {"NAME": "django.contrib.auth.password_validation.UserAttributeSimilarityValidator"},
@@ -111,9 +122,14 @@ STATIC_URL = "static/"
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
 # Django REST Framework
+WEBHOOK_INGESTION_RATE = os.getenv("WEBHOOK_INGESTION_RATE", "100/minute")
+
 REST_FRAMEWORK = {
     "DEFAULT_PAGINATION_CLASS": "rest_framework.pagination.PageNumberPagination",
     "PAGE_SIZE": 20,
+    "DEFAULT_THROTTLE_RATES": {
+        "webhook_ingestion": WEBHOOK_INGESTION_RATE,
+    },
 }
 
 # Celery

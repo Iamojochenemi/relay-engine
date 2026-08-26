@@ -20,9 +20,11 @@ import logging
 
 from django.db import IntegrityError, transaction
 from rest_framework import status
-from rest_framework.decorators import api_view, permission_classes
+from rest_framework.decorators import api_view, permission_classes, throttle_classes
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
+
+from apps.webhooks.throttling import WebhookIngestionThrottle
 
 from apps.webhooks.exceptions import (
     IdempotencyKeyError,
@@ -150,6 +152,7 @@ def _handle_webhook(request, provider: str) -> Response:
 
 @api_view(["POST"])
 @permission_classes([AllowAny])
+@throttle_classes([WebhookIngestionThrottle])
 def paystack_webhook(request):
     """Receive and validate a Paystack webhook."""
     return _handle_webhook(request, WebhookEvent.Provider.PAYSTACK)
@@ -157,6 +160,7 @@ def paystack_webhook(request):
 
 @api_view(["POST"])
 @permission_classes([AllowAny])
+@throttle_classes([WebhookIngestionThrottle])
 def flutterwave_webhook(request):
     """Receive and validate a Flutterwave webhook."""
     return _handle_webhook(request, WebhookEvent.Provider.FLUTTERWAVE)
