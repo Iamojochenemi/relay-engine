@@ -7,7 +7,28 @@ db.sqlite3
 media/
 staticfiles/
 *.egg-info/
+*.egg
 dist/
 build/
 .vscode/
 .idea/
+
+# Testing
+.pytest_cache/
+htmlcov/
+.coverage
+.tox/
+
+# Celery
+*.pid
+celerybeat-schedule
+
+# Logs
+*.log
+
+# Editor swap files
+*.swp
+*.swo
+
+# Type checking
+.mypy_cache/
