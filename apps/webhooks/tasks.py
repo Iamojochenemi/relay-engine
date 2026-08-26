@@ -66,7 +66,8 @@ def process_webhook_event(self, event_id: str):
             # PROCESSING means a retry — status was already set.
             if event.status == WebhookEvent.Status.RECEIVED:
                 event.status = WebhookEvent.Status.PROCESSING
-                event.save(update_fields=["status"])
+                event.processing_started_at = timezone.now()
+                event.save(update_fields=["status", "processing_started_at"])
     except WebhookEvent.DoesNotExist:
         logger.warning(
             "process_webhook_event: event %s not found, skipping.", event_id
@@ -85,9 +86,10 @@ def process_webhook_event(self, event_id: str):
         # Success — transition to PROCESSED
         event.status = WebhookEvent.Status.PROCESSED
         event.processed_at = timezone.now()
+        event.processing_started_at = None
         event.error_message = None
         event.save(
-            update_fields=["status", "processed_at", "error_message"]
+            update_fields=["status", "processed_at", "error_message", "processing_started_at"]
         )
 
     except RetryableWebhookError as exc:
@@ -106,12 +108,14 @@ def process_webhook_event(self, event_id: str):
             )
             event.status = WebhookEvent.Status.DEAD_LETTER
             event.failed_at = timezone.now()
+            event.processing_started_at = None
             event.save(
                 update_fields=[
                     "status",
                     "retry_count",
                     "error_message",
                     "failed_at",
+                    "processing_started_at",
                 ]
             )
             return
@@ -139,7 +143,8 @@ def process_webhook_event(self, event_id: str):
         event.status = WebhookEvent.Status.FAILED
         event.error_message = str(exc)
         event.failed_at = timezone.now()
+        event.processing_started_at = None
         event.save(
-            update_fields=["status", "error_message", "failed_at"]
+            update_fields=["status", "error_message", "failed_at", "processing_started_at"]
         )
         raise

@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import logging
 
+from django.conf import settings
 from django.db import IntegrityError, transaction
 from rest_framework import status
 from rest_framework.decorators import api_view, permission_classes, throttle_classes
@@ -52,6 +53,23 @@ def _handle_webhook(request, provider: str) -> Response:
     """
     # --- Step 1: Access the raw request body as bytes ---
     raw_body: bytes = request.body
+
+    # --- Step 1b: Enforce explicit body size limit (defense-in-depth) ---
+    # CommonMiddleware already enforces DATA_UPLOAD_MAX_MEMORY_SIZE,
+    # but this check provides a documented, logged safety net.
+    max_body_size = getattr(settings, "WEBHOOK_MAX_BODY_SIZE", 1024 * 1024)
+    if len(raw_body) > max_body_size:
+        logger.warning(
+            "Webhook rejected: payload size %d bytes exceeds limit %d bytes "
+            "for provider=%s",
+            len(raw_body),
+            max_body_size,
+            provider,
+        )
+        return Response(
+            {"detail": "Payload too large."},
+            status=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+        )
 
     # --- Step 2: Verify the provider signature BEFORE trusting the payload ---
     try:

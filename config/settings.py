@@ -121,6 +121,18 @@ STATIC_URL = "static/"
 # Default primary key field type
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
+# Webhook processing
+STALE_PROCESSING_THRESHOLD_MINUTES = int(
+    os.getenv("STALE_PROCESSING_THRESHOLD_MINUTES", "10")
+)
+
+# Request body size limit — 1 MiB is generous for payment webhooks
+# (typical payloads are 1-20 KB).  This is enforced by Django's
+# CommonMiddleware before the view runs, and explicitly in the
+# ingestion view as a documented safety net.
+WEBHOOK_MAX_BODY_SIZE = int(os.getenv("WEBHOOK_MAX_BODY_SIZE", str(1024 * 1024)))  # 1 MiB
+DATA_UPLOAD_MAX_MEMORY_SIZE = WEBHOOK_MAX_BODY_SIZE
+
 # Django REST Framework
 WEBHOOK_INGESTION_RATE = os.getenv("WEBHOOK_INGESTION_RATE", "100/minute")
 

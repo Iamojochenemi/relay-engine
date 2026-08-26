@@ -69,6 +69,11 @@ class WebhookEvent(models.Model):
         blank=True,
         help_text="When processing permanently failed (FAILED or DEAD_LETTER).",
     )
+    processing_started_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        help_text="When the event transitioned to PROCESSING. Used to detect stale events.",
+    )
 
     class Meta:
         constraints = [
@@ -81,6 +86,7 @@ class WebhookEvent(models.Model):
             models.Index(fields=["provider"], name="idx_webhook_provider"),
             models.Index(fields=["status"], name="idx_webhook_status"),
             models.Index(fields=["received_at"], name="idx_webhook_received_at"),
+            models.Index(fields=["processing_started_at"], name="idx_webhook_processing_started"),
         ]
         ordering = ["-received_at"]
 
